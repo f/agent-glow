@@ -17,6 +17,7 @@ import agent_glow as ag  # noqa: E402
 SCRIPT = os.path.join(ROOT, "agent_glow.py")
 REAL_DAEMON = ag.Daemon
 REAL_MAC_FIND = ag.MacBacklight.__dict__["find"].__func__
+REAL_GAMESENSE_ADDRESS = ag.gamesense_address
 ORIGINAL = {"effect": 24, "brightness": 255, "speed": 3, "hue": 170, "sat": 255}
 ZED65 = "4d4c:6505"
 SNAP = dict(ORIGINAL, device=ZED65)
@@ -25,9 +26,10 @@ NAMES = {ag.ID_BRIGHTNESS: "brightness", ag.ID_EFFECT: "effect", ag.ID_SPEED: "s
 
 
 def setUpModule():
-    patcher = mock.patch.object(ag.MacBacklight, "find", return_value=None)
-    patcher.start()
-    unittest.addModuleCleanup(patcher.stop)
+    for patcher in (mock.patch.object(ag.MacBacklight, "find", return_value=None),
+                    mock.patch.object(ag, "gamesense_address", return_value=None)):
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
 
 
 class FakeVia:
@@ -1816,6 +1818,198 @@ class HapticAlerts(unittest.TestCase):
         self.assertIn("046d:b042  Logitech MX Master 4: ready (haptics on)", out.getvalue())
         self.assertIn("haptics   : on", out.getvalue())
         self.assertIn('KERNELS=="0005:046D:*"', out.getvalue())
+
+
+class FakeGameSense:
+    """SteelSeries GG's GameSense server on localhost. It records every request and answers 400 to `fail`."""
+
+    def __init__(self, case):
+        import http.server
+        import threading
+        fake = self
+        self.requests = []  # (endpoint, body)
+        self.fail = None
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                endpoint = self.path.strip("/")
+                fake.requests.append((endpoint, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                self.send_response(400 if endpoint == fake.fail else 200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
+        case.addCleanup(self.server.server_close)
+        case.addCleanup(self.server.shutdown)
+        self.address = "127.0.0.1:%d" % self.server.server_address[1]
+
+    def endpoints(self):
+        return [endpoint for endpoint, _body in self.requests]
+
+    def colors(self):
+        return [tuple(body["data"]["frame"]["color"][c] for c in ("red", "green", "blue"))
+                for endpoint, body in self.requests if endpoint == "game_event"]
+
+
+class GameSenseClient(unittest.TestCase):
+    def test_binds_every_mouse_zone_to_the_event_color(self):
+        gs = FakeGameSense(self)
+        client = ag.GameSense.open(gs.address)
+        self.assertEqual(gs.endpoints(), ["game_metadata", "bind_game_event"])
+        bind = gs.requests[1][1]
+        self.assertTrue(bind["value_optional"])
+        zones = {(h["device-type"], h["zone"]) for h in bind["handlers"]}
+        self.assertLessEqual({("mouse", "wheel"), ("mouse", "logo"), ("rgb-3-zone", "three")}, zones)
+        self.assertTrue(all(h["mode"] == "context-color" for h in bind["handlers"]))
+        client.show((255, 0, 0))
+        client.heartbeat()
+        client.stop()
+        self.assertEqual(gs.endpoints()[2:], ["game_event", "game_heartbeat", "stop_game"])
+        self.assertEqual(gs.colors(), [(255, 0, 0)])
+
+    def test_refused_request_raises(self):
+        gs = FakeGameSense(self)
+        gs.fail = "bind_game_event"
+        with self.assertRaises(ag.KeyboardError):
+            ag.GameSense.open(gs.address)
+
+    def test_nothing_to_open_without_steelseries_gg(self):
+        self.assertIsNone(ag.GameSense.open())
+
+    def test_address_comes_from_core_props(self):
+        root = temp_dir(self)
+        path = os.path.join(root, "coreProps.json")
+        patch(self, ag, "gamesense_props_paths", return_value=[os.path.join(root, "missing"), path])
+        with open(path, "w") as f:
+            json.dump({"address": "127.0.0.1:51234", "encryptedAddress": "127.0.0.1:51235"}, f)
+        self.assertEqual(REAL_GAMESENSE_ADDRESS(), "127.0.0.1:51234")
+        with open(path, "w") as f:
+            json.dump({"address": "example.com/path"}, f)
+        self.assertIsNone(REAL_GAMESENSE_ADDRESS())
+
+    def test_qmk_colors_become_rgb(self):
+        self.assertEqual(ag.hsv_rgb(*RED, 255), (255, 0, 0))
+        self.assertEqual(ag.hsv_rgb(*RED, 128), (128, 0, 0))
+        self.assertEqual(ag.hsv_rgb(0, 0, 255), (255, 255, 255))
+        self.assertEqual(max(ag.hsv_rgb(*BLUE, 255)), ag.hsv_rgb(*BLUE, 255)[2])
+
+
+class SteelSeriesAlerts(DaemonCase):
+    def setUp(self):
+        super().setUp()
+        self.gs = FakeGameSense(self)
+        self.gs_opens = 0
+        self.gg_running = True
+        self.keyboard = True
+        self.config({"blink_seconds": 0.5, "steelseries": {"enabled": True}})
+
+    def config(self, data):
+        super().config(data)
+        self.d.open_gamesense = self.open_gamesense
+
+    def open_keyboard(self, cfg):
+        return super().open_keyboard(cfg) if self.keyboard else None
+
+    def open_gamesense(self):
+        self.gs_opens += 1
+        if not self.gg_running:
+            raise ag.KeyboardError("connection refused")
+        return ag.GameSense.open(self.gs.address)
+
+    def test_off_by_default_never_talks_to_gg(self):
+        self.config({"blink_seconds": 0.5})
+        self.need()
+        self.advance(2)
+        self.assertEqual((self.gs_opens, self.gs.requests), (0, []))
+
+    def test_mouse_blinks_with_the_keyboard_then_gg_takes_over_again(self):
+        self.need()
+        self.d.tick()
+        self.advance(1)
+        self.assertEqual(self.gs.colors(), [(255, 0, 0), (0, 0, 0), (255, 0, 0)])
+        self.assertEqual(self.brightness_writes(), [255, 0, 255])
+        self.store.drop("claude", "s1")
+        self.d.tick()
+        self.assertEqual(self.gs.endpoints()[-1], "stop_game")
+        self.advance(5)
+        self.assertEqual(self.gs.endpoints()[-1], "stop_game")
+
+    def test_waiting_agents_take_turns(self):
+        self.need("claude", "a")
+        self.need("codex", "b")
+        self.d.tick()
+        self.advance(1)
+        self.assertEqual(self.gs.colors(), [ag.hsv_rgb(*RED, 255), (0, 0, 0), ag.hsv_rgb(*BLUE, 255)])
+
+    def test_blinks_without_a_keyboard(self):
+        self.keyboard = False
+        self.need("copilot")
+        self.d.tick()
+        self.advance(1)
+        green = ag.hsv_rgb(*GREEN, 255)
+        self.assertEqual(self.gs.colors(), [green, (0, 0, 0), green])
+
+    def test_brightness_dims_the_mouse(self):
+        self.config({"brightness": 128, "steelseries": {"enabled": True}})
+        self.need()
+        self.d.tick()
+        self.assertEqual(self.gs.colors(), [(128, 0, 0)])
+
+    def test_heartbeats_keep_a_steady_color_up(self):
+        self.config({"blink_seconds": 5, "steelseries": {"enabled": True}})
+        self.need()
+        self.d.tick()
+        self.advance(4.5)
+        self.assertEqual(self.gs.endpoints()[2:], ["game_event", "game_heartbeat", "game_heartbeat"])
+
+    def test_missing_gg_is_retried_and_logged_once(self):
+        self.gg_running = False
+        self.need()
+        self.d.tick()
+        self.advance(1)
+        self.assertEqual(self.gs_opens, 1)
+        self.assertEqual(self.brightness_writes()[:1], [255])
+        self.gg_running = True
+        self.advance(ag.RETRY_SECONDS)
+        self.assertTrue(self.gs.colors())
+        self.assertEqual(sum("SteelSeries GG not available" in line for line in self.logs), 1)
+
+    def test_gg_error_mid_alert_reconnects(self):
+        self.need()
+        self.d.tick()
+        self.gs.fail = "game_event"
+        self.advance(0.5)
+        self.assertTrue(any("SteelSeries GG error" in line for line in self.logs))
+        self.gs.fail = None
+        self.advance(ag.RETRY_SECONDS + 0.5)
+        self.assertEqual(self.gs.endpoints().count("bind_game_event"), 2)
+
+    def test_shutdown_gives_gg_its_lighting_back(self):
+        self.need()
+        self.d.tick()
+        self.d.shutdown()
+        self.assertEqual(self.gs.endpoints()[-1], "stop_game")
+
+    def test_devices_and_status(self):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_GLOW_HOME": self.root}), contextlib.redirect_stdout(out), \
+                mock.patch.object(ag, "gamesense_address", return_value=self.gs.address):
+            self.assertEqual(ag.cmd_devices([], hid_module=self.hid), 0)
+            ag.cmd_status([])
+            with mock.patch.object(ag, "gamesense_listening", return_value=False):
+                ag.cmd_devices([], hid_module=self.hid)
+        self.assertIn(f"SteelSeries GG at {self.gs.address}: ready (mouse lighting on)", out.getvalue())
+        self.assertIn("not answering, is GG running?", out.getvalue())
+        self.assertIn("gamesense : on", out.getvalue())
+        self.assertEqual(self.gs.requests, [])
+
+    def test_config_value(self):
+        self.assertFalse(ag.Config({"steelseries": {"enabled": "yes"}}).steelseries_enabled)
+        self.assertTrue(ag.Config({"steelseries": {"enabled": True}}).steelseries_enabled)
 
 
 if __name__ == "__main__":

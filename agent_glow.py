@@ -23,6 +23,7 @@ Configuration and troubleshooting: https://github.com/f/agent-glow
 # light change is a non-saving write, so the lighting stored in the keyboard's EEPROM is never modified.
 # The previous lighting is snapshotted first and
 # put back when the alert ends; if the daemon dies mid-alert, the snapshot is restored on its next start.
+# SteelSeries mice blink through SteelSeries GG, which puts their own lighting back by itself.
 import json
 import os
 import re
@@ -69,6 +70,12 @@ WAVEFORMS = {"sharp_state_change": 0x00, "damp_state_change": 0x01, "sharp_colli
              "wave": 0x09, "firework": 0x0A, "mad": 0x0B, "knock": 0x0C, "jingle": 0x0D, "ringing": 0x0E}
 AGENT_WAVEFORMS = {"claude": "happy_alert", "codex": "angry_alert", "copilot": "ringing"}
 FALLBACK_WAVEFORM, DONE_WAVEFORM = "happy_alert", "completed"
+
+GAMESENSE_GAME, GAMESENSE_EVENT = "AGENT_GLOW", "ALERT"
+NUMBERED_ZONES = ("one", "two", "three", "four", "five", "six", "seven", "eight")
+GAMESENSE_ZONES = {"mouse": ("wheel", "logo", "base"), **{f"rgb-{n}-zone": NUMBERED_ZONES[:n] for n in (1, 2, 3, 8)}}
+# GG puts its own lighting back when no event or heartbeat has arrived for GAMESENSE_IDLE_MS.
+GAMESENSE_IDLE_MS, GAMESENSE_HEARTBEAT, GAMESENSE_TIMEOUT = 6000, 2.0, 1.0
 
 NEEDS_INPUT, DONE = "needs_input", "done"
 AGENTS = ("claude", "codex", "copilot")
@@ -849,6 +856,91 @@ class HapticMouse:
         self.request(self.feature, HAPTIC_PLAY, WAVEFORMS[name])
 
 
+def gamesense_props_paths():
+    if os.name == "nt":
+        root = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+        return [os.path.join(root, "SteelSeries", "SteelSeries Engine 3", "coreProps.json")]
+    if sys.platform == "darwin":
+        return ["/Library/Application Support/SteelSeries Engine 3/coreProps.json",
+                "/Library/Application Support/SteelSeries GG/coreProps.json"]
+    return []  # SteelSeries GG does not run on Linux
+
+
+def gamesense_address():
+    """host:port of the GameSense server, from the coreProps.json SteelSeries GG writes, or None."""
+    for path in gamesense_props_paths():
+        data = read_json(path)
+        address = data.get("address") if isinstance(data, dict) else None
+        if isinstance(address, str) and re.fullmatch(r"[A-Za-z0-9.-]+:\d{1,5}", address):
+            return address
+    return None
+
+
+def gamesense_listening(address):
+    import socket
+    host, port = address.rsplit(":", 1)
+    try:
+        socket.create_connection((host, int(port)), timeout=GAMESENSE_TIMEOUT).close()
+        return True
+    except OSError:
+        return False
+
+
+def hsv_rgb(hue, sat, value):
+    """QMK hue and saturation at brightness value, all 0-255, as (red, green, blue)."""
+    import colorsys
+    return tuple(round(c * 255) for c in colorsys.hsv_to_rgb(hue / 256, sat / 255, value / 255))
+
+
+class GameSense:
+    """SteelSeries GG's local GameSense API, which lights SteelSeries mice in any color until told to stop."""
+
+    def __init__(self, address):
+        self.address = address
+
+    @classmethod
+    def open(cls, address=None):
+        address = address or gamesense_address()
+        if not address:
+            return None
+        gamesense = cls(address)
+        gamesense.register()
+        return gamesense
+
+    def post(self, endpoint, body):
+        import urllib.error
+        import urllib.request
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # GG is on localhost
+        request = urllib.request.Request(f"http://{self.address}/{endpoint}", json.dumps(body).encode(),
+                                         {"Content-Type": "application/json"})
+        try:
+            opener.open(request, timeout=GAMESENSE_TIMEOUT).close()
+        except urllib.error.HTTPError as e:
+            with e:
+                raise KeyboardError(f"GameSense {endpoint}: HTTP {e.code} {e.read()[:200]!r}")
+        except OSError as e:
+            raise KeyboardError(f"GameSense {endpoint}: {e}")
+
+    def register(self):
+        self.post("game_metadata", {"game": GAMESENSE_GAME, "game_display_name": "agent-glow",
+                                    "deinitialize_timer_length_ms": GAMESENSE_IDLE_MS})
+        handlers = [{"device-type": kind, "zone": zone, "mode": "context-color", "context-frame-key": "color"}
+                    for kind, zones in GAMESENSE_ZONES.items() for zone in zones]
+        # value_optional: every event is shown, even though none of them carries a value.
+        self.post("bind_game_event", {"game": GAMESENSE_GAME, "event": GAMESENSE_EVENT, "value_optional": True,
+                                      "handlers": handlers})
+
+    def show(self, rgb):
+        color = dict(zip(("red", "green", "blue"), rgb))
+        self.post("game_event", {"game": GAMESENSE_GAME, "event": GAMESENSE_EVENT, "data": {"frame": {"color": color}}})
+
+    def heartbeat(self):
+        self.post("game_heartbeat", {"game": GAMESENSE_GAME})
+
+    def stop(self):
+        self.post("stop_game", {"game": GAMESENSE_GAME})
+
+
 def same_lighting(live, wanted):
     return (all(live[k] == wanted[k] for k in ("effect", "speed", "hue", "sat"))
             and abs(live["brightness"] - wanted["brightness"]) <= BRIGHTNESS_SLACK)
@@ -895,6 +987,8 @@ class Config:
         self.haptic_waveforms = {name: waveform(waveforms.get(name), AGENT_WAVEFORMS.get(name, FALLBACK_WAVEFORM))
                                  for name in {*AGENT_WAVEFORMS, *waveforms}}
         self.haptic_done = waveform(waveforms.get("done"), DONE_WAVEFORM)
+        steelseries = raw.get("steelseries") if isinstance(raw.get("steelseries"), dict) else {}
+        self.steelseries_enabled = steelseries.get("enabled") is True
 
     def needs_input_color(self, agent):
         return self.colors.get(agent, FALLBACK_COLOR)
@@ -934,10 +1028,16 @@ def open_configured(config):
 
 class Daemon:
     def __init__(self, store, open_keyboard=open_configured, wall=time.time, mono=time.monotonic,
-                 logger=log, open_mouse=HapticMouse.open):
+                 logger=log, open_mouse=HapticMouse.open, open_gamesense=GameSense.open):
         self.store = store
         self.open_keyboard = open_keyboard
         self.open_mouse = open_mouse
+        self.open_gamesense = open_gamesense
+        self.gamesense = None
+        self.gamesense_retry_at = 0.0
+        self.gamesense_logged = False
+        # While SteelSeries GG shows the alert: when it began, the color sent last and when.
+        self.glow = None
         self.mouse = None
         self.mouse_retry_at = 0.0
         self.mouse_logged = False
@@ -1086,6 +1186,67 @@ class Daemon:
             return
         self.buzzed[due[0]] = now
 
+    def gamesense_client(self):
+        if self.gamesense:
+            return self.gamesense
+        now = self.mono()
+        if now < self.gamesense_retry_at:
+            return None
+        try:
+            self.gamesense = self.open_gamesense()
+        except OSError as e:
+            self.gamesense = None
+            if not self.gamesense_logged:
+                self.log(f"cannot use SteelSeries GG: {e}")
+        if self.gamesense is None:
+            self.gamesense_retry_at = now + RETRY_SECONDS
+            if not self.gamesense_logged:
+                self.log("SteelSeries GG not available, will keep retrying")
+                self.gamesense_logged = True
+            return None
+        self.gamesense_logged = False
+        self.log(f"SteelSeries GG connected at {self.gamesense.address}")
+        return self.gamesense
+
+    def release_gamesense(self):
+        if self.gamesense and self.glow and self.glow["rgb"] is not None:
+            try:
+                self.gamesense.stop()
+            except OSError:
+                pass  # GG takes its lighting back by itself after GAMESENSE_IDLE_MS
+        self.gamesense, self.glow = None, None
+
+    def steelseries(self, want):
+        """Show the keyboard's alert on SteelSeries mice too, or blink them by themselves without a keyboard."""
+        cfg = self.config
+        if want is None or not cfg.steelseries_enabled:
+            self.release_gamesense()
+            return
+        now = self.mono()
+        glow = self.glow = self.glow or {"began": now, "rgb": None, "sent": now}
+        if self.alert is not None:
+            on, color = self.alert["on"], self.alert["color"]
+        else:
+            colors, step = want[2], int((now - glow["began"]) / cfg.blink)
+            on, color = step % 2 == 0, colors[step // 2 % len(colors)]
+        rgb = hsv_rgb(*color, cfg.brightness) if on else (0, 0, 0)
+        gamesense = self.gamesense_client()
+        if gamesense is None:
+            return
+        try:
+            if rgb != glow["rgb"]:
+                gamesense.show(rgb)
+            elif now - glow["sent"] >= GAMESENSE_HEARTBEAT:
+                gamesense.heartbeat()
+            else:
+                return
+        except OSError as e:
+            self.log(f"SteelSeries GG error: {e}")
+            self.gamesense, glow["rgb"] = None, None
+            self.gamesense_retry_at = now + RETRY_SECONDS
+            return
+        glow["rgb"], glow["sent"] = rgb, now
+
     def describe(self):
         a = self.alert
         self.log(f"alert {a['kind']} ({', '.join(safe(name, 20) for name in a['agents'])})")
@@ -1159,6 +1320,11 @@ class Daemon:
         self.load_config()
         want = self.desired()
         self.haptics(want)
+        delay = self.light_keyboard(want)
+        self.steelseries(want)  # after the keyboard, so it shows the same blink phase
+        return delay
+
+    def light_keyboard(self, want):
         if want is None:
             if self.alert is not None or self.store.has_snapshot():
                 self.finish()
@@ -1182,6 +1348,7 @@ class Daemon:
             self.finish()
         self.close_keyboard()
         self.close_mouse()
+        self.release_gamesense()
 
 
 # ---------------------------------------------------------------- single instance
@@ -1324,6 +1491,7 @@ def cmd_status(_args):
     print(f"keyboard  : {cfg.describe_keyboard()}  (run `agent-glow devices` to check it)")
     print("agents    : " + (", ".join(a for a in AGENTS if a in cfg.agents) or "none"))
     print("haptics   : " + ("on" if cfg.haptics_enabled else "off"))
+    print("gamesense : " + ("on" if cfg.steelseries_enabled else "off"))
     print("snapshot  : " + ("saved, lighting not restored yet" if store.has_snapshot() else "none"))
     markers, now = store.markers(), time.time()
     print(f"markers   : {len(markers)}")
@@ -1336,12 +1504,17 @@ def cmd_status(_args):
 
 
 def cmd_devices(_args, hid_module=None):
+    cfg = load_config(state_root())
+    address = gamesense_address()  # before hidapi, which GameSense does not need
+    if address:
+        state = "on" if cfg.steelseries_enabled else 'off, set "steelseries": {"enabled": true} in config.json to use it'
+        status = f"ready (mouse lighting {state})" if gamesense_listening(address) else "not answering, is GG running?"
+        print(f"SteelSeries mice:\n    SteelSeries GG at {address}: {status}\n")
     try:
         hid_module = hid_module or load_hid()
     except ImportError as e:
         print(f"hidapi is not available ({e}); run install.py, or `pip install hidapi`")
         return 1
-    cfg = load_config(state_root())
     mouse = HapticMouse.open(hid_module)
     if mouse:
         state = "on" if cfg.haptics_enabled else 'off, set "haptics": {"enabled": true} in config.json to use it'
